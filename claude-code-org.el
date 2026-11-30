@@ -9,13 +9,8 @@
 ;; Claude buffer, insert the link anywhere, and follow it to resume that
 ;; session with "claude --resume".
 ;;
-;; The session id comes from the Claude CLI's SessionStart hook.  Add
-;; this to ~/.claude/settings.json, with bin/claude-code-hook-wrapper
-;; on your PATH:
-;;
-;;   "SessionStart": [{"matcher": "",
-;;                     "hooks": [{"type": "command",
-;;                                "command": "claude-code-hook-wrapper session-start"}]}]
+;; The session id is read on demand: storing a link sends /status to
+;; the Claude buffer, reads its "Session ID:" line and closes the dialog.
 ;;
 ;; Link format: [[claude-session:/abs/project/dir/::SESSION-UUID][desc]]
 
@@ -24,24 +19,30 @@
 (require 'claude-code)
 
 (defvar-local claude-code-org--session-id nil
-  "Id of the Claude session running in this buffer.
+  "Session id last read from /status in this buffer.
 
-Set from the CLI's SessionStart hook, so it follows /clear and /resume.")
+Only used to find a running buffer when following a link; it goes stale
+after /clear or /resume until the next `org-store-link'.")
 
-(defun claude-code-org--track-session (message)
-  "Record the session id from a session-start MESSAGE in its Claude buffer.
+(defun claude-code-org--read-session-id ()
+  "Return the session id of the Claude CLI in the current buffer.
 
-MESSAGE is a `claude-code-event-hook' plist.  Always return nil so other
-hook functions still run and nothing is sent back to the CLI."
-  (when-let* (((eq (plist-get message :type) 'session-start))
-              (buffer (get-buffer (plist-get message :buffer-name)))
-              (json (plist-get message :json-data)))
-    (with-current-buffer buffer
-      (setq claude-code-org--session-id
-            (gethash "session_id" (json-parse-string json)))))
-  nil)
-
-(add-hook 'claude-code-event-hook #'claude-code-org--track-session)
+Send /status, wait up to 5 seconds for its \"Session ID:\" line, then
+send <escape> to close the dialog."
+  ;; ponytail: scrapes the /status TUI; breaks if the CLI renames the field.
+  (claude-code--term-send-string claude-code-terminal-backend "/status")
+  (sit-for 0.1)
+  (claude-code--term-send-string claude-code-terminal-backend (kbd "RET"))
+  (unwind-protect
+      (with-timeout (5 (user-error "No \"Session ID:\" in /status output"))
+        ;; Only search the screen, where the dialog renders, not the scrollback.
+        (while (not (save-excursion
+                      (goto-char (point-max))
+                      (re-search-backward "Session ID: +\\([0-9a-f-]\\{36\\}\\)"
+                                          (save-excursion (forward-line -60) (point)) t)))
+          (accept-process-output (get-buffer-process (current-buffer)) 0.1))
+        (match-string-no-properties 1))
+    (claude-code--term-send-string claude-code-terminal-backend (kbd "ESC"))))
 
 (defun claude-code-org-follow (path _arg)
   "Resume the Claude session in PATH (\"DIR::SESSION-ID\").
@@ -59,8 +60,7 @@ Switch to its buffer instead if the session is already running."
   "Store a link to the Claude session in the current claude-code buffer."
   (when (claude-code--buffer-p (current-buffer))
     (let ((dir (claude-code--directory))
-          (id (or claude-code-org--session-id
-                  (user-error "No session id yet; add a SessionStart hook running \"claude-code-hook-wrapper session-start\""))))
+          (id (setq claude-code-org--session-id (claude-code-org--read-session-id))))
       (org-link-store-props
        :type "claude-session"
        :link (format "claude-session:%s::%s" dir id)
