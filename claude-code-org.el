@@ -12,7 +12,12 @@
 ;; The session id is read on demand: storing a link sends /status to
 ;; the Claude buffer, reads its "Session ID:" line and closes the dialog.
 ;;
-;; Link format: [[claude-session:/abs/project/dir/::SESSION-UUID][desc]]
+;; The link also keeps the buffer's instance name, so following it
+;; reopens the session under that name.  It only prompts for a new name
+;; when a buffer with the saved one is already running.
+;;
+;; Link format: [[claude-session:/abs/project/dir/::SESSION-UUID::INSTANCE][desc]]
+;; ("::INSTANCE" is omitted for the default, unnamed instance.)
 
 ;;; Code:
 (require 'ol)
@@ -45,26 +50,39 @@ send <escape> to close the dialog."
     (claude-code--term-send-string claude-code-terminal-backend (kbd "ESC"))))
 
 (defun claude-code-org-follow (path _arg)
-  "Resume the Claude session in PATH (\"DIR::SESSION-ID\").
+  "Resume the Claude session in PATH (\"DIR::SESSION-ID[::INSTANCE]\").
 
-Switch to its buffer instead if the session is already running."
-  (pcase-let ((`(,dir ,id) (split-string path "::")))
+Switch to its buffer instead if the session is already running.  Start
+it under INSTANCE (the default instance when absent), prompting for a
+new instance name only if a buffer with that name is already running."
+  (pcase-let ((`(,dir ,id ,instance) (split-string path "::")))
     (if-let* ((buffer (seq-find (lambda (buf)
                                   (equal id (buffer-local-value 'claude-code-org--session-id buf)))
                                 (claude-code--find-all-claude-buffers))))
         (pop-to-buffer buffer)
-      (cl-letf (((symbol-function 'claude-code--directory) (lambda () dir)))
-        (claude-code--start nil (list "--resume" id) nil t)))))
+      (let ((prompt (symbol-function 'claude-code--prompt-for-instance-name)))
+        (cl-letf (((symbol-function 'claude-code--directory) (lambda () dir))
+                  ((symbol-function 'claude-code--prompt-for-instance-name)
+                   (lambda (dir existing-instance-names &optional force-prompt)
+                     ;; `claude-code--start' lists the unnamed instance as "default".
+                     (if (member (or instance "default") existing-instance-names)
+                         (funcall prompt dir existing-instance-names force-prompt)
+                       instance))))
+          (claude-code--start nil (list "--resume" id) nil t))))))
 
 (defun claude-code-org-store-link ()
   "Store a link to the Claude session in the current claude-code buffer."
   (when (claude-code--buffer-p (current-buffer))
     (let ((dir (claude-code--directory))
-          (id (setq claude-code-org--session-id (claude-code-org--read-session-id))))
+          (id (setq claude-code-org--session-id (claude-code-org--read-session-id)))
+          (instance (claude-code--extract-instance-name-from-buffer-name (buffer-name))))
       (org-link-store-props
        :type "claude-session"
-       :link (format "claude-session:%s::%s" dir id)
-       :description (format "Claude %s (%s)" (abbreviate-file-name dir) (substring id 0 8))))))
+       :link (concat (format "claude-session:%s::%s" dir id)
+                     (when instance (format "::%s" instance)))
+       :description (format "Claude %s%s (%s)" (abbreviate-file-name dir)
+                            (if instance (format ":%s" instance) "")
+                            (substring id 0 8))))))
 
 (org-link-set-parameters "claude-session"
                          :follow #'claude-code-org-follow
