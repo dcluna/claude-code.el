@@ -14,7 +14,9 @@
 ;;
 ;; The link also keeps the buffer's instance name, so following it
 ;; reopens the session under that name.  It only prompts for a new name
-;; when a buffer with the saved one is already running.
+;; when a buffer with the saved one is already running.  If the session
+;; itself is running under another name, it asks whether to switch to
+;; it, fork it into a new buffer, or rename that buffer.
 ;;
 ;; Link format: [[claude-session:/abs/project/dir/::SESSION-UUID::INSTANCE][desc]]
 ;; ("::INSTANCE" is omitted for the default, unnamed instance.)
@@ -49,26 +51,87 @@ send <escape> to close the dialog."
         (match-string-no-properties 1))
     (claude-code--term-send-string claude-code-terminal-backend (kbd "ESC"))))
 
+(defvar claude-code-org--renamed-buffers nil
+  "Alist of (ORIGINAL-NAME . BUFFER) for Claude buffers renamed by links.
+
+The CLI keeps sending hook events under the name its buffer started
+with (its CLAUDE_BUFFER_NAME), so `claude-code-org--translate-hook-buffer'
+maps that name to the buffer's current one.")
+
+(defun claude-code-org--translate-hook-buffer (args)
+  "Point `claude-code-handle-hook' ARGS at a buffer renamed by a link.
+
+Leave ARGS alone when a live buffer has the original name again, since
+its hooks then belong to that buffer."
+  (pcase-let ((`(,type ,name . ,rest) args))
+    (if-let* (((not (get-buffer name)))
+              (buffer (alist-get name claude-code-org--renamed-buffers nil nil #'equal))
+              ((buffer-live-p buffer)))
+        `(,type ,(buffer-name buffer) ,@rest)
+      args)))
+
+(advice-add 'claude-code-handle-hook :filter-args #'claude-code-org--translate-hook-buffer)
+
+(defun claude-code-org--buffer-name (dir instance)
+  "Return the Claude buffer name for INSTANCE in DIR."
+  (cl-letf (((symbol-function 'claude-code--directory) (lambda () dir)))
+    (claude-code--buffer-name instance)))
+
+(defun claude-code-org--rename (buffer name)
+  "Rename Claude BUFFER to NAME, keeping its CLI hook events routed to it."
+  (unless (rassq buffer claude-code-org--renamed-buffers)
+    (push (cons (buffer-name buffer) buffer) claude-code-org--renamed-buffers))
+  (with-current-buffer buffer
+    (rename-buffer name)))
+
+(defun claude-code-org--resume (dir switches instance)
+  "Start Claude in DIR with SWITCHES under INSTANCE.
+
+Prompt for a new instance name only if a buffer for INSTANCE is already
+running."
+  (let ((prompt (symbol-function 'claude-code--prompt-for-instance-name)))
+    (cl-letf (((symbol-function 'claude-code--directory) (lambda () dir))
+              ((symbol-function 'claude-code--prompt-for-instance-name)
+               (lambda (dir existing-instance-names &optional force-prompt)
+                 ;; `claude-code--start' lists the unnamed instance as "default".
+                 (if (member (or instance "default") existing-instance-names)
+                     (funcall prompt dir existing-instance-names force-prompt)
+                   instance))))
+      (claude-code--start nil switches nil t))))
+
+(defun claude-code-org--open-running (buffer dir id instance)
+  "Open session ID, already running in BUFFER, as INSTANCE in DIR.
+
+Switch to BUFFER when its name already matches INSTANCE.  Otherwise ask
+whether to switch to it, fork the session into a new INSTANCE buffer, or
+rename BUFFER to INSTANCE (offered only when that name is free)."
+  (let ((name (claude-code-org--buffer-name dir instance)))
+    (if (equal (buffer-name buffer) name)
+        (pop-to-buffer buffer)
+      (pcase (car (read-multiple-choice
+                   (format "Session already running in %s" (buffer-name buffer))
+                   `((?s "switch" ,(format "Switch to %s" (buffer-name buffer)))
+                     (?f "fork" ,(format "Resume a copy with a new session id in %s" name))
+                     ,@(unless (get-buffer name)
+                         `((?r "rename" ,(format "Rename %s to %s" (buffer-name buffer) name)))))))
+        (?s (pop-to-buffer buffer))
+        (?f (claude-code-org--resume dir (list "--resume" id "--fork-session") instance))
+        (?r (claude-code-org--rename buffer name)
+            (pop-to-buffer buffer))))))
+
 (defun claude-code-org-follow (path _arg)
   "Resume the Claude session in PATH (\"DIR::SESSION-ID[::INSTANCE]\").
 
-Switch to its buffer instead if the session is already running.  Start
-it under INSTANCE (the default instance when absent), prompting for a
-new instance name only if a buffer with that name is already running."
+Start it under INSTANCE (the default instance when absent), prompting
+for a new instance name only if a buffer with that name is already
+running.  If the session is already running, see
+`claude-code-org--open-running'."
   (pcase-let ((`(,dir ,id ,instance) (split-string path "::")))
     (if-let* ((buffer (seq-find (lambda (buf)
                                   (equal id (buffer-local-value 'claude-code-org--session-id buf)))
                                 (claude-code--find-all-claude-buffers))))
-        (pop-to-buffer buffer)
-      (let ((prompt (symbol-function 'claude-code--prompt-for-instance-name)))
-        (cl-letf (((symbol-function 'claude-code--directory) (lambda () dir))
-                  ((symbol-function 'claude-code--prompt-for-instance-name)
-                   (lambda (dir existing-instance-names &optional force-prompt)
-                     ;; `claude-code--start' lists the unnamed instance as "default".
-                     (if (member (or instance "default") existing-instance-names)
-                         (funcall prompt dir existing-instance-names force-prompt)
-                       instance))))
-          (claude-code--start nil (list "--resume" id) nil t))))))
+        (claude-code-org--open-running buffer dir id instance)
+      (claude-code-org--resume dir (list "--resume" id) instance))))
 
 (defun claude-code-org-store-link ()
   "Store a link to the Claude session in the current claude-code buffer."
